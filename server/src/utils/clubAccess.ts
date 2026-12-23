@@ -1,29 +1,41 @@
 import { MembershipRole, MembershipStatus } from '@prisma/client';
 import { prisma } from '../prisma';
 
+function isNonEmptyId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 export async function ensureAdminForClub(userId: string, clubId: string): Promise<boolean> {
-  const membership = await prisma.clubMembership.findFirst({
+  if (!isNonEmptyId(userId) || !isNonEmptyId(clubId)) {
+    return false;
+  }
+
+  const membership = await prisma.clubMembership.findUnique({
     where: {
-      userId,
-      clubId,
-      role: MembershipRole.ADMIN,
-      status: MembershipStatus.APPROVED,
+      userId_clubId: { userId, clubId },
     },
-    select: { id: true },
+    select: {
+      role: true,
+      status: true,
+    },
   });
 
-  return Boolean(membership);
+  return membership?.role === MembershipRole.ADMIN && membership?.status === MembershipStatus.APPROVED;
 }
 
 export async function ensureMemberOfClub(userId: string, clubId: string): Promise<boolean> {
-  const membership = await prisma.clubMembership.findFirst({
+  if (!isNonEmptyId(userId) || !isNonEmptyId(clubId)) {
+    return false;
+  }
+
+  const membership = await prisma.clubMembership.findUnique({
     where: {
-      userId,
-      clubId,
-      status: MembershipStatus.APPROVED,
+      userId_clubId: { userId, clubId },
     },
-    select: { id: true },
+    select: {
+      status: true,
+    },
   });
 
-  return Boolean(membership);
+  return membership?.status === MembershipStatus.APPROVED;
 }

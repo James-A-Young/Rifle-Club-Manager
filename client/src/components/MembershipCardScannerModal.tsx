@@ -7,7 +7,6 @@ export interface MemberCardPreviewResponse {
   member: {
     id: string;
     name: string;
-    email: string;
   };
   userFirearms: SimpleFirearm[];
   memberCardSignInToken: string;

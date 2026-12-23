@@ -12,6 +12,7 @@ import {
 import { formatZodError } from '../utils/zodError';
 import { googleWalletService, CreatePassParams } from '../services/googleWallet';
 import { walletWalletService } from '../services/walletWallet';
+import { rememberIssuedGooglePass } from './walletWebhooks';
 import { recordUserProfileHistoryChange, TrackedProfile } from '../services/profileHistory';
 import { getDeclarationStatus } from '../services/section21Declaration';
 import {
@@ -816,6 +817,9 @@ async function handleMembershipPassGenerateRequest(req: AuthRequest, res: Respon
     }
 
     const passResult = await googleWalletService.issueMembershipPass(passRequest);
+    if (passResult?.id) {
+      rememberIssuedGooglePass(passResult.id, membership.id);
+    }
 
     res.json(passResult);
     

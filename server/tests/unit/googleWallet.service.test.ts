@@ -14,6 +14,7 @@ afterEach(() => {
 });
 
 import { GoogleWalletService } from '../../src/services/googleWallet';
+import { signMembershipCardQr } from '../../src/utils/membershipCardQr';
 
 describe('GoogleWalletService', () => {
   it('validates 6-digit hex colors', () => {
@@ -59,7 +60,7 @@ describe('GoogleWalletService', () => {
     expect(passObject.header.defaultValue.value).toBe('John Doe');
     expect(passObject.cardTitle.defaultValue.value).toBe('Test Club Membership');
     expect(passObject.barcode.type).toBe('QR_CODE');
-    expect(passObject.barcode.value).toBe('membership:club-456:user-123');
+    expect(passObject.barcode.value).toBe(signMembershipCardQr('club-456', 'user-123'));
     expect(passObject.textModulesData).toHaveLength(3);
   });
 
