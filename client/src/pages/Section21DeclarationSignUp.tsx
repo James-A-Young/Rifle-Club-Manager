@@ -29,7 +29,9 @@ export default function Section21DeclarationSignUp() {
       await refreshUser();
 
       const nextPath = searchParams.get('next')?.trim();
-      const destination = nextPath && nextPath.startsWith('/') ? nextPath : '/';
+      const destination = nextPath && nextPath.startsWith('/') && !nextPath.startsWith('//') && !nextPath.startsWith('/\\')
+        ? nextPath
+        : '/';
 
       // On success, navigate to the dashboard after a short delay to show success message
       setTimeout(() => {

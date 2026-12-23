@@ -12,6 +12,7 @@ import { prisma } from '../../src/prisma';
 import { emailService } from '../../src/services/email';
 import { encryptStoredTwoFactorSecret } from '../../src/services/twoFactor';
 import { walletWalletService } from '../../src/services/walletWallet';
+import { signMembershipCardQr } from '../../src/utils/membershipCardQr';
 
 const app = createApp();
 const ORIGINAL_TURNSTILE_SECRET_KEY = process.env.TURNSTILE_SECRET_KEY;
@@ -1500,11 +1501,12 @@ describe('visits routes', () => {
       .set(authHeader(admin))
       .send({ memberCardSignInEnabled: true });
 
-    const qrData = `membership:${club.id}:${admin.id}`;
+    const { accessToken } = await createKioskAccessToken(club.id);
+    const qrData = signMembershipCardQr(club.id, admin.id);
 
     const res = await request(app)
       .post('/api/visits/kiosk/qr-scan')
-      .send({ qrData, clubId: club.id });
+      .send({ qrData, clubId: club.id, signInAccessToken: accessToken });
 
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
@@ -1512,22 +1514,33 @@ describe('visits routes', () => {
     expect(res.body.userId).toBe(admin.id);
   });
 
-  it('supports legacy membership card QR format for sign-in', async () => {
-    const { club, admin } = await createClubWithAdmin();
+  it('supports legacy membership card QR format for sign-in when opted in', async () => {
+    const previous = process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR;
+    process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR = 'true';
+    try {
+      const { club, admin } = await createClubWithAdmin();
 
-    await request(app)
-      .post(`/api/clubs/${club.id}/settings`)
-      .set(authHeader(admin))
-      .send({ memberCardSignInEnabled: true });
+      await request(app)
+        .post(`/api/clubs/${club.id}/settings`)
+        .set(authHeader(admin))
+        .send({ memberCardSignInEnabled: true });
 
-    const qrData = `club:${club.id}:member:${admin.id}`;
+      const { accessToken } = await createKioskAccessToken(club.id);
+      const qrData = `club:${club.id}:member:${admin.id}`;
 
-    const res = await request(app)
-      .post('/api/visits/kiosk/qr-scan')
-      .send({ qrData, clubId: club.id });
+      const res = await request(app)
+        .post('/api/visits/kiosk/qr-scan')
+        .send({ qrData, clubId: club.id, signInAccessToken: accessToken });
 
-    expect(res.status).toBe(201);
-    expect(res.body.userId).toBe(admin.id);
+      expect(res.status).toBe(201);
+      expect(res.body.userId).toBe(admin.id);
+    } finally {
+      if (previous === undefined) {
+        delete process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR;
+      } else {
+        process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR = previous;
+      }
+    }
   });
 
   it('previews card scan and confirms member-linked kiosk sign-in', async () => {
@@ -1554,12 +1567,13 @@ describe('visits routes', () => {
     const previewRes = await request(app)
       .post('/api/visits/kiosk/qr-preview')
       .send({
-        qrData: `membership:${club.id}:${admin.id}`,
+        qrData: signMembershipCardQr(club.id, admin.id),
         signInAccessToken: accessToken,
       });
 
     expect(previewRes.status).toBe(200);
     expect(previewRes.body.member.id).toBe(admin.id);
+    expect(previewRes.body.member.email).toBeUndefined();
     expect(previewRes.body.memberCardSignInToken).toBeTruthy();
     expect(Array.isArray(previewRes.body.userFirearms)).toBe(true);
     expect(previewRes.body.userFirearms.map((f: { id: string }) => f.id)).toContain(personalFirearm.id);
@@ -1590,12 +1604,13 @@ describe('visits routes', () => {
 
   it('rejects QR scan when member card sign-in disabled', async () => {
     const { club, admin } = await createClubWithAdmin();
+    const { accessToken } = await createKioskAccessToken(club.id);
 
-    const qrData = `club:${club.id}:member:${admin.id}`;
+    const qrData = signMembershipCardQr(club.id, admin.id);
 
     const res = await request(app)
       .post('/api/visits/kiosk/qr-scan')
-      .send({ qrData, clubId: club.id });
+      .send({ qrData, clubId: club.id, signInAccessToken: accessToken });
 
     expect(res.status).toBe(403);
     expect(res.body.error).toContain('not enabled');
@@ -1609,9 +1624,11 @@ describe('visits routes', () => {
       .set(authHeader(admin))
       .send({ memberCardSignInEnabled: true });
 
+    const { accessToken } = await createKioskAccessToken(club.id);
+
     const res = await request(app)
       .post('/api/visits/kiosk/qr-scan')
-      .send({ qrData: 'invalid-qr', clubId: club.id });
+      .send({ qrData: 'invalid-qr', clubId: club.id, signInAccessToken: accessToken });
 
     expect(res.status).toBe(400);
   });
@@ -1624,19 +1641,20 @@ describe('visits routes', () => {
       .set(authHeader(admin))
       .send({ memberCardSignInEnabled: true });
 
-    const qrData = `club:${club.id}:member:${admin.id}`;
+    const { accessToken } = await createKioskAccessToken(club.id);
+    const qrData = signMembershipCardQr(club.id, admin.id);
 
     // First sign-in
     const res1 = await request(app)
       .post('/api/visits/kiosk/qr-scan')
-      .send({ qrData, clubId: club.id });
+      .send({ qrData, clubId: club.id, signInAccessToken: accessToken });
 
     expect(res1.status).toBe(201);
 
     // Duplicate sign-in
     const res2 = await request(app)
       .post('/api/visits/kiosk/qr-scan')
-      .send({ qrData, clubId: club.id });
+      .send({ qrData, clubId: club.id, signInAccessToken: accessToken });
 
     expect(res2.status).toBe(409);
   });

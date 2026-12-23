@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { api, setToken } from '../api';
+import { useAuth } from '../auth/AuthContext';
 import { useConfig } from '../context/ConfigContext';
 import GdprPolicyModal from '../components/GdprPolicyModal';
 
@@ -74,13 +75,16 @@ function isUnder18(dateOfBirth: string): boolean {
 }
 
 export default function Register() {
+  const { refreshUser } = useAuth();
   const { turnstileSiteKey, clientOrigin } = useConfig();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const inviteToken = useMemo(() => searchParams.get('inviteToken')?.trim() ?? '', [searchParams]);
   const nextPath = useMemo(() => {
     const next = searchParams.get('next')?.trim();
-    return next && next.startsWith('/') ? next : '/';
+    return next && next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/\\')
+      ? next
+      : '/';
   }, [searchParams]);
 
   const loginHref = useMemo(() => {
@@ -312,8 +316,12 @@ export default function Register() {
         turnstileToken: turnstileSiteKey ? turnstileToken : undefined,
       });
       setToken(data.token);
+      await refreshUser();
+      const destination = nextPath !== '/'
+        ? `/section21-declaration-signup?next=${encodeURIComponent(nextPath)}`
+        : '/section21-declaration-signup';
       // Redirect to Section 21 declaration signup after successful registration
-      navigate('/section21-declaration-signup', { replace: true });
+      navigate(destination, { replace: true });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err) || 'Registration failed';
       if (isPasswordValidationMessage(message)) {

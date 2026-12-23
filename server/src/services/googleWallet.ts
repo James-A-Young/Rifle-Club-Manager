@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import type { JWTInput } from 'google-auth-library';
 import { google, walletobjects_v1 } from 'googleapis';
 import * as jwt from 'jsonwebtoken';
+import { signMembershipCardQr } from '../utils/membershipCardQr';
 
 const WALLET_SCOPE = 'https://www.googleapis.com/auth/wallet_object.issuer';
 const DEFAULT_LOGO_URL =
@@ -241,7 +242,7 @@ export class GoogleWalletService {
       ],
       barcode: {
         type: 'QR_CODE',
-        value: `membership:${params.clubId}:${params.userId}`,
+        value: signMembershipCardQr(params.clubId, params.userId),
         alternateText: `${params.clubName} Member`,
       },
       hexBackgroundColor:

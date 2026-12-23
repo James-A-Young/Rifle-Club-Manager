@@ -10,6 +10,7 @@ import { jwtSecret, JWT_SIGN_IN_ACCESS_EXPIRES_MINUTES } from '../config/jwt';
 import { auditFirearmLinkDenied, auditKioskSignIn } from '../middleware/auditLog';
 import { ensureAdminForClub } from '../utils/clubAccess';
 import { isKioskLink } from '../utils/signInLinks';
+import { verifyMembershipCardQr } from '../utils/membershipCardQr';
 import { streamSignInHistoryCsv } from '../services/exports/signInHistoryExport';
 
 const router = Router();
@@ -53,11 +54,6 @@ type MemberCardSignInTokenPayload = {
   clubId: string;
   userId: string;
   tokenType: string;
-};
-
-type MembershipCardIdentity = {
-  clubId: string;
-  userId: string;
 };
 
 async function fetchMemberSnapshot(userId: string): Promise<MemberSnapshot | null> {
@@ -171,26 +167,6 @@ function verifyMemberCardSignInToken(memberCardSignInToken: string): MemberCardS
   } catch {
     return null;
   }
-}
-
-function parseMembershipCardQrData(qrData: string): MembershipCardIdentity | null {
-  const legacyMatch = qrData.match(/^club:([^:]+):member:(.+)$/);
-  if (legacyMatch) {
-    return {
-      clubId: legacyMatch[1],
-      userId: legacyMatch[2],
-    };
-  }
-
-  const walletMatch = qrData.match(/^membership:([^:]+):(.+)$/);
-  if (walletMatch) {
-    return {
-      clubId: walletMatch[1],
-      userId: walletMatch[2],
-    };
-  }
-
-  return null;
 }
 
 async function resolveHistoricalSearchMemberIds(clubId: string, search: string): Promise<string[]> {
@@ -1341,6 +1317,7 @@ router.patch('/club/:clubId/signout-all', requireAuth, async (req: AuthRequest, 
 const qrScanSchema = z.object({
   qrData: z.string().min(1, 'QR data is required'),
   clubId: z.string().min(1, 'Club ID is required'),
+  signInAccessToken: z.string().min(1, 'signInAccessToken is required'),
 });
 
 const qrPreviewSchema = z.object({
@@ -1388,7 +1365,7 @@ router.post('/kiosk/qr-preview', async (req: AuthRequest, res: Response) => {
     return;
   }
 
-  const cardIdentity = parseMembershipCardQrData(parsed.data.qrData);
+  const cardIdentity = verifyMembershipCardQr(parsed.data.qrData);
   if (!cardIdentity || cardIdentity.clubId !== accessPayload.clubId) {
     res.status(400).json({ error: 'Invalid QR code format or club mismatch' });
     return;
@@ -1431,7 +1408,7 @@ router.post('/kiosk/qr-preview', async (req: AuthRequest, res: Response) => {
 
   const member = await prisma.user.findUnique({
     where: { id: cardIdentity.userId },
-    select: { id: true, name: true, email: true },
+    select: { id: true, name: true },
   });
 
   if (!member) {
@@ -1461,6 +1438,7 @@ router.post('/kiosk/qr-preview', async (req: AuthRequest, res: Response) => {
       signInLinkId: accessPayload.signInLinkId,
       clubId: accessPayload.clubId,
       userId: cardIdentity.userId,
+      purpose: 'member-card-sign-in',
       tokenType: 'member-card-sign-in',
     },
     jwtSecret,
@@ -1471,7 +1449,6 @@ router.post('/kiosk/qr-preview', async (req: AuthRequest, res: Response) => {
     member: {
       id: member.id,
       name: member.name,
-      email: member.email,
     },
     userFirearms,
     memberCardSignInToken,
@@ -1560,6 +1537,7 @@ router.post('/kiosk/qr-signin-confirm', async (req: AuthRequest, res: Response) 
   }
 
   let firearmUsedId = parsed.data.firearmUsedId;
+  let unlinkedSerialSnapshot: string | undefined;
 
   if (firearmUsedId) {
     const ownedFirearm = await prisma.firearm.findFirst({
@@ -1595,17 +1573,7 @@ router.post('/kiosk/qr-signin-confirm', async (req: AuthRequest, res: Response) 
     if (existingFirearm) {
       firearmUsedId = existingFirearm.id;
     } else {
-      const firearm = await prisma.firearm.create({
-        data: {
-          make: 'Unknown',
-          model: 'Unknown',
-          caliber: 'Unknown',
-          serialNumber: parsed.data.firearmSerialNumber,
-          ownerType: OwnerType.USER,
-          userId: cardPayload.userId,
-        },
-      });
-      firearmUsedId = firearm.id;
+      unlinkedSerialSnapshot = parsed.data.firearmSerialNumber;
     }
   }
 
@@ -1638,6 +1606,8 @@ router.post('/kiosk/qr-signin-confirm', async (req: AuthRequest, res: Response) 
   const firearmSnapshot = await fetchFirearmSnapshot(firearmUsedId);
   if (firearmSnapshot) {
     Object.assign(visitData, firearmSnapshot);
+  } else if (unlinkedSerialSnapshot) {
+    visitData.firearmSerialSnapshot = unlinkedSerialSnapshot;
   }
 
   const visit = await prisma.visitLog.create({
@@ -1660,9 +1630,34 @@ router.post('/kiosk/qr-scan', attachOptionalAuth, async (req: AuthRequest, res: 
     return;
   }
 
-  const { qrData, clubId } = parsed.data;
+  const { qrData, clubId, signInAccessToken } = parsed.data;
 
   try {
+    const accessPayload = verifySignInAccessToken(signInAccessToken);
+    if (!accessPayload || accessPayload.clubId !== clubId) {
+      res.status(401).json({ error: 'Invalid or expired sign-in access token' });
+      return;
+    }
+
+    const signInLink = await prisma.signInLink.findUnique({
+      where: { id: accessPayload.signInLinkId },
+    });
+
+    if (!signInLink) {
+      res.status(404).json({ error: 'Link not found' });
+      return;
+    }
+
+    if (signInLink.expiresAt < new Date()) {
+      res.status(410).json({ error: 'Link expired' });
+      return;
+    }
+
+    if (!isKioskLink(signInLink.expiresAt)) {
+      res.status(400).json({ error: 'Only kiosk links support membership card scanning' });
+      return;
+    }
+
     // Check if club has member card sign-in enabled
     const clubSettings = await prisma.clubSettings.findUnique({
       where: { clubId },
@@ -1673,7 +1668,7 @@ router.post('/kiosk/qr-scan', attachOptionalAuth, async (req: AuthRequest, res: 
       return;
     }
 
-    const cardIdentity = parseMembershipCardQrData(qrData);
+    const cardIdentity = verifyMembershipCardQr(qrData);
     if (!cardIdentity || cardIdentity.clubId !== clubId) {
       res.status(400).json({ error: 'Invalid QR code format or club mismatch' });
       return;
@@ -1725,6 +1720,8 @@ router.post('/kiosk/qr-scan', attachOptionalAuth, async (req: AuthRequest, res: 
         timeIn: new Date(),
       },
     });
+
+    auditKioskSignIn(req.ip, clubId, 'member', userId);
 
     res.status(201).json({
       success: true,

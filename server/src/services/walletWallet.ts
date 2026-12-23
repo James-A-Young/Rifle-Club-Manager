@@ -1,3 +1,5 @@
+import { signMembershipCardQr } from '../utils/membershipCardQr';
+
 type WalletWalletBarcodeFormat = 'QR' | 'PDF417' | 'Aztec' | 'Code128';
 
 type WalletWalletField = {
@@ -154,7 +156,7 @@ export class WalletWalletService {
     );
 
     return {
-      barcodeValue: `membership:${params.clubId}:${params.userId}`,
+      barcodeValue: signMembershipCardQr(params.clubId, params.userId),
       barcodeFormat: 'QR',
       logoText: params.clubName,
       organizationName: params.clubName,

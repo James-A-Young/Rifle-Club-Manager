@@ -50,14 +50,35 @@ export const AUTH_COOKIE_OPTIONS = {
 
 function decodeToken(token: string): { id: string; email: string } | null {
   try {
-    const payload = jwt.verify(token, jwtSecret) as {
-      id: string;
-      email: string;
-      purpose?: string;
-    };
-    if (payload.purpose && payload.purpose !== 'auth') {
+    const raw = jwt.verify(token, jwtSecret);
+    if (!raw || typeof raw !== 'object') {
       return null;
     }
+
+    const payload = raw as {
+      id?: unknown;
+      email?: unknown;
+      purpose?: unknown;
+      tokenType?: unknown;
+    };
+
+    if (payload.tokenType !== undefined) {
+      return null;
+    }
+
+    if (payload.purpose !== undefined && payload.purpose !== 'auth') {
+      return null;
+    }
+
+    if (
+      typeof payload.id !== 'string'
+      || payload.id.trim().length === 0
+      || typeof payload.email !== 'string'
+      || payload.email.trim().length === 0
+    ) {
+      return null;
+    }
+
     return { id: payload.id, email: payload.email };
   } catch {
     return null;

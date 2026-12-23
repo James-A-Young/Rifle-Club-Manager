@@ -177,7 +177,9 @@ router.get('/:token', attachOptionalAuth, async (req: AuthRequest, res: Response
     where: { cryptoToken },
     include: {
       club: {
-        include: {
+        select: {
+          id: true,
+          name: true,
           firearms: {
             where: { ownerType: OwnerType.CLUB, deletedAt: null },
             select: {
@@ -211,6 +213,7 @@ router.get('/:token', attachOptionalAuth, async (req: AuthRequest, res: Response
     {
       signInLinkId: link.id,
       clubId: link.clubId,
+      purpose: 'sign-in-access',
       tokenType: 'sign-in-access',
     },
     jwtSecret,

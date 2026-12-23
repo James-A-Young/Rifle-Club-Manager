@@ -27,6 +27,7 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../../src/app';
 import { prisma } from '../../src/prisma';
 import jwt from 'jsonwebtoken';
+import { signMembershipCardQr } from '../../src/utils/membershipCardQr';
 
 const app = createApp();
 const unique = (prefix: string) => `${prefix}-${Math.random().toString(36).slice(2)}`;
@@ -409,5 +410,142 @@ describe('security: cookie-based authentication', () => {
   it('rejects requests with neither Bearer header nor cookie', async () => {
     const res = await request(app).get('/api/users/me');
     expect(res.status).toBe(401);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. Sign-in JWT isolation & kiosk QR hardening
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('security: sign-in JWT isolation and kiosk QR hardening', () => {
+  it('rejects sign-in-access JWT on protected endpoints', async () => {
+    const { club } = await createClubWithAdmin();
+    const link = await prisma.signInLink.create({
+      data: {
+        clubId: club.id,
+        cryptoToken: `jwt-iso-${unique('tok')}`,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      },
+    });
+
+    const linkRes = await request(app).get(`/api/sign-in-links/${link.cryptoToken}`);
+    expect(linkRes.status).toBe(200);
+    expect(linkRes.body.club.ownerId).toBeUndefined();
+    const accessToken = linkRes.body.accessToken as string;
+
+    const firearmsRes = await request(app)
+      .get('/api/firearms')
+      .set({ Authorization: `Bearer ${accessToken}` });
+    expect(firearmsRes.status).toBe(401);
+
+    const membersRes = await request(app)
+      .get(`/api/clubs/${club.id}/members`)
+      .set({ Authorization: `Bearer ${accessToken}` });
+    expect(membersRes.status).toBe(401);
+  });
+
+  it('rejects QR scan without signInAccessToken and rejects unsigned QR payloads', async () => {
+    const { club, admin } = await createClubWithAdmin();
+    await prisma.clubSettings.upsert({
+      where: { clubId: club.id },
+      update: { memberCardSignInEnabled: true },
+      create: { clubId: club.id, memberCardSignInEnabled: true },
+    });
+
+    const kioskLink = await prisma.signInLink.create({
+      data: {
+        clubId: club.id,
+        cryptoToken: `kiosk-qr-sec-${unique('tok')}`,
+        expiresAt: new Date(Date.now() + 6 * 365 * 24 * 60 * 60 * 1000),
+      },
+    });
+    const linkRes = await request(app).get(`/api/sign-in-links/${kioskLink.cryptoToken}`);
+    expect(linkRes.status).toBe(200);
+    const accessToken = linkRes.body.accessToken as string;
+
+    const missingTokenRes = await request(app)
+      .post('/api/visits/kiosk/qr-scan')
+      .send({
+        qrData: signMembershipCardQr(club.id, admin.id),
+        clubId: club.id,
+      });
+    expect(missingTokenRes.status).toBe(400);
+
+    const validQr = signMembershipCardQr(club.id, admin.id);
+    const tamperedQr = `${validQr.slice(0, -1)}${validQr.endsWith('A') ? 'B' : 'A'}`;
+    const tamperedRes = await request(app)
+      .post('/api/visits/kiosk/qr-scan')
+      .send({
+        qrData: tamperedQr,
+        clubId: club.id,
+        signInAccessToken: accessToken,
+      });
+    expect(tamperedRes.status).toBe(400);
+
+    const previousLegacySetting = process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR;
+    process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR = 'false';
+    try {
+      const unsignedRes = await request(app)
+        .post('/api/visits/kiosk/qr-scan')
+        .send({
+          qrData: `membership:${club.id}:${admin.id}`,
+          clubId: club.id,
+          signInAccessToken: accessToken,
+        });
+      expect(unsignedRes.status).toBe(400);
+    } finally {
+      if (previousLegacySetting === undefined) {
+        delete process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR;
+      } else {
+        process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR = previousLegacySetting;
+      }
+    }
+  });
+
+  it('records unknown firearmSerialNumber as snapshot on kiosk confirm without creating a personal Firearm row', async () => {
+    const { club, admin } = await createClubWithAdmin();
+    await prisma.clubSettings.upsert({
+      where: { clubId: club.id },
+      update: { memberCardSignInEnabled: true },
+      create: { clubId: club.id, memberCardSignInEnabled: true },
+    });
+
+    const kioskLink = await prisma.signInLink.create({
+      data: {
+        clubId: club.id,
+        cryptoToken: `kiosk-confirm-sec-${unique('tok')}`,
+        expiresAt: new Date(Date.now() + 6 * 365 * 24 * 60 * 60 * 1000),
+      },
+    });
+    const linkRes = await request(app).get(`/api/sign-in-links/${kioskLink.cryptoToken}`);
+    const accessToken = linkRes.body.accessToken as string;
+
+    const previewRes = await request(app)
+      .post('/api/visits/kiosk/qr-preview')
+      .send({
+        qrData: signMembershipCardQr(club.id, admin.id),
+        signInAccessToken: accessToken,
+      });
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.body.member.email).toBeUndefined();
+
+    const unknownSerial = unique('UNKNOWN-SER');
+    const confirmRes = await request(app)
+      .post('/api/visits/kiosk/qr-signin-confirm')
+      .send({
+        signInAccessToken: accessToken,
+        memberCardSignInToken: previewRes.body.memberCardSignInToken,
+        purpose: 'Practice',
+        firearmSerialNumber: unknownSerial,
+      });
+
+    expect(confirmRes.status).toBe(201);
+    expect(confirmRes.body.firearmUsedId).toBeNull();
+    expect(confirmRes.body.firearmSerialSnapshot).toBe(unknownSerial);
+
+    const createdFirearm = await prisma.firearm.findFirst({
+      where: { serialNumber: unknownSerial, userId: admin.id },
+    });
+    expect(createdFirearm).toBeNull();
   });
 });
