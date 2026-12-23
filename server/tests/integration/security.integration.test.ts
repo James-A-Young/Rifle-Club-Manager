@@ -471,14 +471,35 @@ describe('security: sign-in JWT isolation and kiosk QR hardening', () => {
       });
     expect(missingTokenRes.status).toBe(400);
 
-    const unsignedRes = await request(app)
+    const validQr = signMembershipCardQr(club.id, admin.id);
+    const tamperedQr = `${validQr.slice(0, -1)}${validQr.endsWith('A') ? 'B' : 'A'}`;
+    const tamperedRes = await request(app)
       .post('/api/visits/kiosk/qr-scan')
       .send({
-        qrData: `membership:${club.id}:${admin.id}`,
+        qrData: tamperedQr,
         clubId: club.id,
         signInAccessToken: accessToken,
       });
-    expect(unsignedRes.status).toBe(400);
+    expect(tamperedRes.status).toBe(400);
+
+    const previousLegacySetting = process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR;
+    process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR = 'false';
+    try {
+      const unsignedRes = await request(app)
+        .post('/api/visits/kiosk/qr-scan')
+        .send({
+          qrData: `membership:${club.id}:${admin.id}`,
+          clubId: club.id,
+          signInAccessToken: accessToken,
+        });
+      expect(unsignedRes.status).toBe(400);
+    } finally {
+      if (previousLegacySetting === undefined) {
+        delete process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR;
+      } else {
+        process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR = previousLegacySetting;
+      }
+    }
   });
 
   it('records unknown firearmSerialNumber as snapshot on kiosk confirm without creating a personal Firearm row', async () => {

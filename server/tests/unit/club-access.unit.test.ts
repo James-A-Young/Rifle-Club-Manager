@@ -1,7 +1,21 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { MembershipRole, MembershipStatus } from '@prisma/client';
 
 const findUniqueMock = vi.fn();
+
+vi.mock('@prisma/client', () => ({
+  MembershipRole: {
+    ADMIN: 'ADMIN',
+    MEMBER: 'MEMBER',
+    PROBATIONARY_MEMBER: 'PROBATIONARY_MEMBER',
+    JUNIOR: 'JUNIOR',
+  },
+  MembershipStatus: {
+    PENDING: 'PENDING',
+    APPROVED: 'APPROVED',
+    REJECTED: 'REJECTED',
+    INACTIVE: 'INACTIVE',
+  },
+}));
 
 vi.mock('../../src/prisma', () => ({
   prisma: {
@@ -11,6 +25,7 @@ vi.mock('../../src/prisma', () => ({
   },
 }));
 
+import { MembershipRole, MembershipStatus } from '@prisma/client';
 import { ensureAdminForClub, ensureMemberOfClub } from '../../src/utils/clubAccess';
 
 describe('clubAccess', () => {

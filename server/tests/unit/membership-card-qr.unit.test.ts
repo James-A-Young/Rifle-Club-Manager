@@ -26,13 +26,21 @@ describe('membershipCardQr', () => {
     expect(verifyMembershipCardQr(`membership:club-1:user-2:${tamperedSig}`)).toBeNull();
   });
 
-  it('rejects unsigned legacy formats by default', () => {
+  it('accepts unsigned legacy formats by default', () => {
     delete process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR;
-    expect(verifyMembershipCardQr('membership:club-1:user-2')).toBeNull();
-    expect(verifyMembershipCardQr('club:club-1:member:user-2')).toBeNull();
+    expect(verifyMembershipCardQr('membership:club-1:user-2')).toEqual({ clubId: 'club-1', userId: 'user-2' });
+    expect(verifyMembershipCardQr('club:club-1:member:user-2')).toEqual({ clubId: 'club-1', userId: 'user-2' });
+    expect(verifyMembershipCardQr('invalid-qr')).toBeNull();
   });
 
-  it('allows legacy unsigned formats only when ALLOW_LEGACY_UNSIGNED_MEMBER_QR=true', () => {
+  it('rejects unsigned legacy formats when ALLOW_LEGACY_UNSIGNED_MEMBER_QR=false and accepts them when true', () => {
+    const qr = signMembershipCardQr('club-1', 'user-2');
+
+    process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR = 'false';
+    expect(verifyMembershipCardQr('membership:club-1:user-2')).toBeNull();
+    expect(verifyMembershipCardQr('club:club-1:member:user-2')).toBeNull();
+    expect(verifyMembershipCardQr(qr)).toEqual({ clubId: 'club-1', userId: 'user-2' });
+
     process.env.ALLOW_LEGACY_UNSIGNED_MEMBER_QR = 'true';
     expect(verifyMembershipCardQr('membership:club-1:user-2')).toEqual({ clubId: 'club-1', userId: 'user-2' });
     expect(verifyMembershipCardQr('club:club-1:member:user-2')).toEqual({ clubId: 'club-1', userId: 'user-2' });
