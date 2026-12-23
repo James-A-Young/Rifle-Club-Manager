@@ -1,10 +1,13 @@
 import { generateKeyPairSync, sign } from 'crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  consumeWebhookNonce,
+  completeWebhookNonce,
   lengthPrefixedConcat,
+  releaseWebhookNonce,
+  reserveWebhookNonce,
   resetGoogleWalletWebhookVerifierForTests,
   setGoogleRootKeysFetcherForTests,
+  setSeenNoncesMaxSizeForTests,
   verifyGoogleWalletWebhookEnvelope,
 } from '../../src/services/googleWalletWebhookVerifier';
 
@@ -222,11 +225,118 @@ describe('googleWalletWebhookVerifier', () => {
     expect(result).toMatchObject({ ok: false, status: 503 });
   });
 
-  it('rejects duplicate nonces until expiration', () => {
+  it('reserves, releases, and completes nonces without losing replay protection', () => {
     const exp = Date.now() + 60_000;
-    expect(consumeWebhookNonce('n1', exp)).toBe(true);
-    expect(consumeWebhookNonce('n1', exp)).toBe(false);
-    expect(consumeWebhookNonce('n2', Date.now() - 10)).toBe(true);
-    expect(consumeWebhookNonce('n2', exp)).toBe(true);
+    expect(reserveWebhookNonce('n1', exp)).toBe('reserved');
+    // Pending reservation blocks concurrent duplicates
+    expect(reserveWebhookNonce('n1', exp)).toBe('duplicate');
+
+    // Releasing a pending reservation allows retry
+    releaseWebhookNonce('n1');
+    expect(reserveWebhookNonce('n1', exp)).toBe('reserved');
+
+    // Completing marks the nonce consumed until expiration
+    completeWebhookNonce('n1', exp);
+    expect(reserveWebhookNonce('n1', exp)).toBe('duplicate');
+    // Releasing a completed nonce is a no-op
+    releaseWebhookNonce('n1');
+    expect(reserveWebhookNonce('n1', exp)).toBe('duplicate');
+
+    // Expired completed nonces can be reused
+    const expiredAt = Date.now() - 10;
+    expect(reserveWebhookNonce('n2', expiredAt)).toBe('reserved');
+    completeWebhookNonce('n2', expiredAt);
+    expect(reserveWebhookNonce('n2', exp)).toBe('reserved');
+  });
+
+  it('returns capacity_exceeded instead of evicting unexpired nonces', () => {
+    setSeenNoncesMaxSizeForTests(2);
+    const futureExp = Date.now() + 60_000;
+    const pastExp = Date.now() - 10;
+
+    expect(reserveWebhookNonce('a', futureExp)).toBe('reserved');
+    completeWebhookNonce('a', futureExp);
+    expect(reserveWebhookNonce('b', futureExp)).toBe('reserved');
+    completeWebhookNonce('b', futureExp);
+
+    // At capacity with only unexpired nonces: fail closed and keep existing entries
+    expect(reserveWebhookNonce('c', futureExp)).toBe('capacity_exceeded');
+    expect(reserveWebhookNonce('a', futureExp)).toBe('duplicate');
+    expect(reserveWebhookNonce('b', futureExp)).toBe('duplicate');
+
+    // Once an entry expires, capacity frees up
+    completeWebhookNonce('a', pastExp);
+    expect(reserveWebhookNonce('c', futureExp)).toBe('reserved');
+  });
+
+  it('coalesces concurrent root-key fetches on a cold cache', async () => {
+    const root = generateP256KeyPair();
+    const intermediate = generateP256KeyPair();
+    let fetchCount = 0;
+
+    setGoogleRootKeysFetcherForTests(async () => {
+      fetchCount += 1;
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return [{ keyValue: root.publicKeyDerBase64, protocolVersion: PROTOCOL_VERSION }];
+    });
+
+    const envelopes = Array.from({ length: 5 }, (_, idx) => buildSignedEnvelope({
+      rootPrivateKey: root.privateKey,
+      intermediateKeyPair: intermediate,
+      message: {
+        classId: `${ISSUER_ID}.v1-membership`,
+        objectId: `${ISSUER_ID}.club-1-user-${idx}`,
+        eventType: 'save',
+        expTimeMillis: Date.now() + 5 * 60 * 1000,
+        nonce: `nonce-coalesce-${idx}`,
+      },
+    }));
+
+    const results = await Promise.all(
+      envelopes.map(env => verifyGoogleWalletWebhookEnvelope(env, ISSUER_ID)),
+    );
+
+    expect(fetchCount).toBe(1);
+    expect(results.every(r => r.ok)).toBe(true);
+  });
+
+  it('backs off after failed root-key fetches and returns 503', async () => {
+    const root = generateP256KeyPair();
+    const intermediate = generateP256KeyPair();
+    let fetchCount = 0;
+
+    setGoogleRootKeysFetcherForTests(async () => {
+      fetchCount += 1;
+      throw new Error('upstream unavailable');
+    });
+
+    const envelope = buildSignedEnvelope({
+      rootPrivateKey: root.privateKey,
+      intermediateKeyPair: intermediate,
+    });
+
+    const first = await verifyGoogleWalletWebhookEnvelope(envelope, ISSUER_ID);
+    const second = await verifyGoogleWalletWebhookEnvelope(envelope, ISSUER_ID);
+
+    expect(first).toMatchObject({ ok: false, status: 503 });
+    expect(second).toMatchObject({ ok: false, status: 503 });
+    expect(fetchCount).toBe(1);
+  });
+
+  it('returns 503 when no usable root keys are returned', async () => {
+    const root = generateP256KeyPair();
+    const intermediate = generateP256KeyPair();
+
+    setGoogleRootKeysFetcherForTests(async () => [
+      { keyValue: root.publicKeyDerBase64, protocolVersion: 'ECv1' },
+    ]);
+
+    const envelope = buildSignedEnvelope({
+      rootPrivateKey: root.privateKey,
+      intermediateKeyPair: intermediate,
+    });
+
+    const result = await verifyGoogleWalletWebhookEnvelope(envelope, ISSUER_ID);
+    expect(result).toMatchObject({ ok: false, status: 503 });
   });
 });

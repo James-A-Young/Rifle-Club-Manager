@@ -6,9 +6,18 @@ const SENDER_ID = 'GooglePayPasses';
 const ROOT_KEYS_CACHE_TTL_MS = 60 * 60 * 1000;
 const ROOT_KEYS_MIN_REFRESH_INTERVAL_MS = 60 * 1000;
 const ROOT_KEYS_FETCH_TIMEOUT_MS = 5_000;
+const ROOT_KEYS_FAILURE_BASE_BACKOFF_MS = 5_000;
+const ROOT_KEYS_FAILURE_MAX_BACKOFF_MS = 60_000;
 const MAX_EXP_FUTURE_SKEW_MS = 24 * 60 * 60 * 1000;
 const SEEN_NONCES_MAX_SIZE = 50_000;
 const ISSUER_ID_REGEX = /^\d{5,}$/;
+
+export type NonceReservationResult = 'reserved' | 'duplicate' | 'capacity_exceeded';
+
+interface NonceEntry {
+  expTimeMillis: number;
+  status: 'pending' | 'completed';
+}
 
 export type WalletEventType = 'save' | 'del';
 
@@ -43,9 +52,13 @@ export type VerifyWebhookResult =
 type RootKeysFetcher = () => Promise<GoogleRootKeyEntry[]>;
 
 let cachedRootKeys: { keys: GoogleRootKeyEntry[]; fetchedAtMs: number } | null = null;
-let lastRefreshAttemptMs = 0;
+let inFlightRootKeysFetch: Promise<GoogleRootKeyEntry[]> | null = null;
+let lastFetchAttemptMs = 0;
+let consecutiveFetchFailures = 0;
+let nextRetryAllowedAtMs = 0;
 
-const seenNonces = new Map<string, number>();
+let seenNoncesMaxSize = SEEN_NONCES_MAX_SIZE;
+const seenNonces = new Map<string, NonceEntry>();
 
 const defaultRootKeysFetcher: RootKeysFetcher = async () => {
   const controller = new AbortController();
@@ -82,10 +95,18 @@ export function setGoogleRootKeysFetcherForTests(fetcher: RootKeysFetcher): void
   rootKeysFetcher = fetcher;
 }
 
+export function setSeenNoncesMaxSizeForTests(maxSize: number): void {
+  seenNoncesMaxSize = maxSize;
+}
+
 export function resetGoogleWalletWebhookVerifierForTests(): void {
   rootKeysFetcher = defaultRootKeysFetcher;
   cachedRootKeys = null;
-  lastRefreshAttemptMs = 0;
+  inFlightRootKeysFetch = null;
+  lastFetchAttemptMs = 0;
+  consecutiveFetchFailures = 0;
+  nextRetryAllowedAtMs = 0;
+  seenNoncesMaxSize = SEEN_NONCES_MAX_SIZE;
   seenNonces.clear();
 }
 
@@ -146,24 +167,60 @@ async function fetchGoogleRootKeys(forceRefresh = false): Promise<{
   refreshed: boolean;
 }> {
   const nowMs = Date.now();
+  const activeCachedKeys = cachedRootKeys !== null
+    ? filterActiveRootKeys(cachedRootKeys.keys, nowMs)
+    : [];
   const cacheFresh =
     cachedRootKeys !== null && nowMs - cachedRootKeys.fetchedAtMs < ROOT_KEYS_CACHE_TTL_MS;
 
-  if (!forceRefresh && cacheFresh) {
-    return { keys: filterActiveRootKeys(cachedRootKeys!.keys, nowMs), refreshed: false };
+  if (!forceRefresh && cacheFresh && activeCachedKeys.length > 0) {
+    return { keys: activeCachedKeys, refreshed: false };
   }
 
-  if (
-    forceRefresh
-    && cachedRootKeys !== null
-    && nowMs - lastRefreshAttemptMs < ROOT_KEYS_MIN_REFRESH_INTERVAL_MS
-  ) {
-    return { keys: filterActiveRootKeys(cachedRootKeys.keys, nowMs), refreshed: false };
+  if (inFlightRootKeysFetch !== null) {
+    const keys = await inFlightRootKeysFetch;
+    return { keys: filterActiveRootKeys(keys, Date.now()), refreshed: true };
   }
 
-  lastRefreshAttemptMs = nowMs;
-  const fetched = await rootKeysFetcher();
-  cachedRootKeys = { keys: fetched, fetchedAtMs: Date.now() };
+  if (forceRefresh && nowMs - lastFetchAttemptMs < ROOT_KEYS_MIN_REFRESH_INTERVAL_MS) {
+    if (activeCachedKeys.length > 0) {
+      return { keys: activeCachedKeys, refreshed: false };
+    }
+    throw new Error('Google Wallet root keys refresh throttled');
+  }
+
+  if (nowMs < nextRetryAllowedAtMs) {
+    if (activeCachedKeys.length > 0) {
+      return { keys: activeCachedKeys, refreshed: false };
+    }
+    throw new Error('Google Wallet root keys fetch in backoff');
+  }
+
+  lastFetchAttemptMs = nowMs;
+  const fetchPromise = rootKeysFetcher()
+    .then((fetched) => {
+      cachedRootKeys = { keys: fetched, fetchedAtMs: Date.now() };
+      consecutiveFetchFailures = 0;
+      nextRetryAllowedAtMs = 0;
+      return fetched;
+    })
+    .catch((err) => {
+      consecutiveFetchFailures += 1;
+      const backoffMs = Math.min(
+        ROOT_KEYS_FAILURE_BASE_BACKOFF_MS * (2 ** (consecutiveFetchFailures - 1)),
+        ROOT_KEYS_FAILURE_MAX_BACKOFF_MS,
+      );
+      nextRetryAllowedAtMs = Date.now() + backoffMs;
+      throw err;
+    })
+    .finally(() => {
+      if (inFlightRootKeysFetch === fetchPromise) {
+        inFlightRootKeysFetch = null;
+      }
+    });
+
+  inFlightRootKeysFetch = fetchPromise;
+  const fetched = await fetchPromise;
   return { keys: filterActiveRootKeys(fetched, Date.now()), refreshed: true };
 }
 
@@ -292,25 +349,31 @@ export async function verifyGoogleWalletWebhookEnvelope(
     return { ok: false, status: 503, error: 'Unable to load Google Wallet signing keys' };
   }
 
-  let intermediateVerified = verifyIntermediateWithRootKeys(
+  let rootKeys = rootKeysResult.keys;
+  let intermediateVerified = rootKeys.length > 0 && verifyIntermediateWithRootKeys(
     intermediateBytes,
     envelope.intermediateSignatures,
-    rootKeysResult.keys,
+    rootKeys,
   );
 
   if (!intermediateVerified && !rootKeysResult.refreshed) {
     try {
       const refreshedResult = await fetchGoogleRootKeys(true);
       if (refreshedResult.refreshed) {
-        intermediateVerified = verifyIntermediateWithRootKeys(
+        rootKeys = refreshedResult.keys;
+        intermediateVerified = rootKeys.length > 0 && verifyIntermediateWithRootKeys(
           intermediateBytes,
           envelope.intermediateSignatures,
-          refreshedResult.keys,
+          rootKeys,
         );
       }
     } catch {
       return { ok: false, status: 503, error: 'Unable to refresh Google Wallet signing keys' };
     }
+  }
+
+  if (rootKeys.length === 0) {
+    return { ok: false, status: 503, error: 'No usable Google Wallet signing keys available' };
   }
 
   if (!intermediateVerified) {
@@ -347,30 +410,39 @@ export async function verifyGoogleWalletWebhookEnvelope(
   return { ok: true, message };
 }
 
-export function consumeWebhookNonce(nonce: string, expTimeMillis: number): boolean {
+export function reserveWebhookNonce(nonce: string, expTimeMillis: number): NonceReservationResult {
   const nowMs = Date.now();
-  const existingExp = seenNonces.get(nonce);
-  if (existingExp !== undefined) {
-    if (nowMs <= existingExp) {
-      return false;
+  const existing = seenNonces.get(nonce);
+  if (existing !== undefined) {
+    if (existing.status === 'pending' || nowMs <= existing.expTimeMillis) {
+      return 'duplicate';
     }
     seenNonces.delete(nonce);
   }
 
-  if (seenNonces.size >= SEEN_NONCES_MAX_SIZE) {
-    for (const [key, exp] of seenNonces.entries()) {
-      if (nowMs > exp) {
+  if (seenNonces.size >= seenNoncesMaxSize) {
+    for (const [key, entry] of seenNonces.entries()) {
+      if (entry.status === 'completed' && nowMs > entry.expTimeMillis) {
         seenNonces.delete(key);
       }
     }
   }
 
-  while (seenNonces.size >= SEEN_NONCES_MAX_SIZE) {
-    const oldestKey = seenNonces.keys().next().value;
-    if (oldestKey === undefined) break;
-    seenNonces.delete(oldestKey);
+  if (seenNonces.size >= seenNoncesMaxSize) {
+    return 'capacity_exceeded';
   }
 
-  seenNonces.set(nonce, expTimeMillis);
-  return true;
+  seenNonces.set(nonce, { expTimeMillis, status: 'pending' });
+  return 'reserved';
+}
+
+export function completeWebhookNonce(nonce: string, expTimeMillis: number): void {
+  seenNonces.set(nonce, { expTimeMillis, status: 'completed' });
+}
+
+export function releaseWebhookNonce(nonce: string): void {
+  const existing = seenNonces.get(nonce);
+  if (existing?.status === 'pending') {
+    seenNonces.delete(nonce);
+  }
 }
